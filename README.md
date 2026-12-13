@@ -35,11 +35,14 @@ A session is what the sign-in window captured: `{"cookies":"li_at=…; JSESSIONI
 
 Every request needs `Authorization: Bearer <token>`; a request with an `Origin` header is refused, so no web page can reach it.
 
-- `GET /status`: who is signed in, the realtime state (`connected`, `reconnecting`, `signed_out`, `failed`), event counts.
-- `GET /conversations?before=<ms>`: the primary inbox, 20 a page, newest first. Each has `id` (LinkedIn's thread id, `2-…`, as in `linkedin.com/messaging/thread/<id>/`), `title`, `group`, `unread`, `lastActivity`, `people` (name, headline, photo, profile link), `last` message, and `categories` (`INMAIL`, …).
+- `GET /status`: who is signed in (`me`, `meId`), the realtime state (`connected`, `reconnecting`, `signed_out`, `failed`), event counts.
+- `GET /conversations?cursor=<token>`: the primary inbox, 20 a page, newest first, returning `{conversations, nextCursor}`. Each has `id` (LinkedIn's thread id, `2-…`, as in `linkedin.com/messaging/thread/<id>/`), `title`, `group`, `unread`, `lastActivity`, `lastRead`, `people` (name, headline, photo, profile link), `last` message, and `categories` (`INMAIL`, …).
+- `POST /sync`: runs `GetConversationsBySyncToken` and returns `{conversations, readStateChanges}` with any read-state diffs observed since the last snapshot.
 - `GET /threads/{id}/messages?before=<ms>&count=<n>`: a thread's messages, oldest first, at most 50.
 - `POST /threads/{id}/messages` with `{"id":"<uuid>","text":"…"}`: send a text reply, at most 8,000 characters, to a conversation the helper listed (404 otherwise). Answers `{"id","at"}`, LinkedIn's id and time for the new message. A send that failed keeps its id spent: the same id again answers 409, so a retry never sends twice.
-- `GET /events`: Server-Sent Events, `message`, `conversation`, `seen`, `signed_out`, `failed`.
+- `GET /events`: Server-Sent Events: `message`, `conversation`, `seen` (with `{thread, messageId, seenAt, seenBy, seenBySelf}`), `read_state` (with `{thread, read, lastReadAt, seenMessageId, source}`), `signed_out`, `failed`.
+
+Set `LINKEDIN_HELPER_KEYCHAIN_SERVICE` to override the default Keychain service (`Rasks LinkedIn`), e.g. `Steer LinkedIn` when bundled with Steer for Mac.
 
 A 401 from LinkedIn answers 401 and sends `signed_out`.
 
