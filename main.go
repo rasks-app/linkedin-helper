@@ -18,10 +18,11 @@
 // with no Matrix server, behind a small API on 127.0.0.1:
 //
 //	GET  /status                         who is signed in, and the realtime state
-//	GET  /conversations?before=<ms>      the primary inbox, 20 at a time, with unread state
+//	GET  /conversations?cursor=<token>   the primary inbox, 20 at a time, with unread state
+//	POST /sync                           catch up via GetConversationsBySyncToken and diff read state
 //	GET  /threads/{thread}/messages      a thread's messages, newest last (?before=<ms>&count=)
 //	POST /threads/{thread}/messages      send one text reply the person approved in Rasks
-//	GET  /events                         Server-Sent Events: each new message as it lands
+//	GET  /events                         Server-Sent Events: messages, conversations, seen receipts, read_state
 //
 // Its one write is a text reply in a conversation it already listed: it never
 // starts a conversation, sends a file, reacts, marks read, or looks up a
@@ -93,7 +94,11 @@ type store interface {
 
 func main() {
 	log := zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr, TimeFormat: time.TimeOnly}).With().Timestamp().Logger()
-	keys := keychainStore{service: keychainService, account: keychainAccount}
+	service := strings.TrimSpace(os.Getenv("LINKEDIN_HELPER_KEYCHAIN_SERVICE"))
+	if service == "" {
+		service = defaultKeychainService
+	}
+	keys := keychainStore{service: service, account: keychainAccount}
 
 	cmd := "serve"
 	args := os.Args[1:]
@@ -177,7 +182,7 @@ func serve(log zerolog.Logger, keys store, args []string) {
 	}
 	h.token = randomToken()
 	// The first line on stdout is how the Mac app finds the helper.
-	ready, _ := json.Marshal(map[string]any{"ready": true, "url": "http://" + ln.Addr().String(), "token": h.token, "me": h.name, "version": version})
+	ready, _ := json.Marshal(map[string]any{"ready": true, "url": "http://" + ln.Addr().String(), "token": h.token, "me": h.name, "meId": h.me.ID(), "version": version})
 	fmt.Println(string(ready))
 
 	go h.keepCookies(ctx)
@@ -214,9 +219,14 @@ type helper struct {
 	saved      string
 	savedToken string
 
-	peopleMu sync.Mutex
-	people   map[string]person
-	threads  map[string]linkedingo.URN
+	peopleMu  sync.Mutex
+	people    map[string]person
+	threads   map[string]linkedingo.URN
+	msgThread map[string]string
+	readState map[string]convReadState
+
+	// fetchSync wraps GetConversationsBySyncToken so tests can inject a fake.
+	fetchSync func(ctx context.Context) (*linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation], error)
 
 	// send makes LinkedIn's one write call (the client's SendMessage; tests
 	// pass a fake). sendMu runs one send at a time, and sent keeps each Rasks
@@ -224,6 +234,33 @@ type helper struct {
 	send   func(ctx context.Context, conv linkedingo.URN, text, id string) (linkedingo.Message, error)
 	sendMu sync.Mutex
 	sent   map[string]sentReply
+}
+
+// convReadState tracks the last observed read/lastReadAt snapshot per thread so
+// realtime conversation/tab-badge updates and GetConversationsBySyncToken catch-ups
+// emit structured read_state transitions.
+type convReadState struct {
+	Read       bool
+	LastReadAt int64
+}
+
+// readStateEvent is published on GET /events as type "read_state" whenever a
+// conversation's read state advances or a self seen-receipt lands.
+type readStateEvent struct {
+	Thread        string `json:"thread"`
+	Read          bool   `json:"read"`
+	LastReadAt    int64  `json:"lastReadAt,omitempty"`
+	SeenMessageID string `json:"seenMessageId,omitempty"`
+	Source        string `json:"source"`
+}
+
+// seenEvent is published on GET /events as type "seen" with structured receipt details.
+type seenEvent struct {
+	Thread        string `json:"thread,omitempty"`
+	MessageID     string `json:"messageId,omitempty"`
+	SeenAt        int64  `json:"seenAt,omitempty"`
+	SeenBy        person `json:"seenBy"`
+	SeenBySelf    bool   `json:"seenBySelf"`
 }
 
 // sentReply is what a send answered: the message LinkedIn made, or why it failed.
@@ -234,9 +271,26 @@ type sentReply struct {
 }
 
 func newHelper(log zerolog.Logger, keys store) *helper {
-	h := &helper{log: log, keys: keys, subs: map[chan []byte]struct{}{}, counts: map[string]int{}, people: map[string]person{}, threads: map[string]linkedingo.URN{}, sent: map[string]sentReply{}, state: "starting"}
+	h := &helper{
+		log:       log,
+		keys:      keys,
+		subs:      map[chan []byte]struct{}{},
+		counts:    map[string]int{},
+		people:    map[string]person{},
+		threads:   map[string]linkedingo.URN{},
+		msgThread: map[string]string{},
+		readState: map[string]convReadState{},
+		sent:      map[string]sentReply{},
+		state:     "starting",
+	}
+	h.fetchSync = func(ctx context.Context) (*linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation], error) {
+		if h.cli == nil {
+			return nil, linkedingo.ErrClientIsNil
+		}
+		return h.cli.GetConversationsBySyncToken(ctx)
+	}
 	h.send = func(ctx context.Context, conv linkedingo.URN, text, id string) (linkedingo.Message, error) {
-		resp, err := h.cli.SendMessage(ctx, conv, linkedingo.SendMessageBody{Text: text}, nil, id)
+		resp, err := h.cli.SendMessage(ctx, conv, linkedingo.SendMessageBody{Text: text}, nil, id, linkedingo.ConversationStateAccepted)
 		if err != nil {
 			return linkedingo.Message{}, err
 		}
@@ -360,10 +414,6 @@ func (h *helper) start(ctx context.Context) error {
 			h.setState("signed_out", err.Error())
 			h.publish("signed_out", map[string]any{"error": err.Error()})
 		},
-		UnknownError: func(_ context.Context, err error) {
-			h.setState("failed", err.Error())
-			h.publish("failed", map[string]any{"error": err.Error()})
-		},
 		DecoratedEvent: h.onEvent,
 		ConversationsSyncToken: func(_ context.Context, token string) {
 			h.mu.Lock()
@@ -377,14 +427,76 @@ func (h *helper) start(ctx context.Context) error {
 }
 
 func (h *helper) catchUp(ctx context.Context) {
-	resp, err := h.cli.GetConversationsBySyncToken(ctx)
+	resp, err := h.fetchSync(ctx)
 	if err != nil {
+		if isSignedOut(err) {
+			h.setState("signed_out", err.Error())
+			h.publish("signed_out", map[string]any{"error": err.Error()})
+			return
+		}
 		h.log.Warn().Err(err).Msg("Couldn't catch up")
 		return
 	}
-	for _, conv := range resp.Elements {
-		h.publish("conversation", h.conversation(conv))
+	if resp == nil {
+		return
 	}
+	for _, conv := range resp.Elements {
+		h.handleConversationUpdate(conv, "sync")
+	}
+}
+
+func (h *helper) handleConversationUpdate(conv linkedingo.Conversation, source string) {
+	c := h.conversation(conv)
+	h.publish("conversation", c)
+	if rs, changed := h.diffConversationReadState(c, source); changed {
+		h.publish("read_state", rs)
+	}
+}
+
+// diffConversationReadState compares a conversation's (read, lastReadAt) against
+// the last snapshot seen for that thread and returns a readStateEvent whenever the
+// read flag changes, lastReadAt advances, or a newly observed conversation arrives
+// already marked read.
+func (h *helper) diffConversationReadState(c conversation, source string) (readStateEvent, bool) {
+	if c.ID == "" {
+		return readStateEvent{}, false
+	}
+	cur := convReadState{Read: !c.Unread, LastReadAt: c.LastRead}
+	h.peopleMu.Lock()
+	prev, seen := h.readState[c.ID]
+	h.readState[c.ID] = cur
+	h.peopleMu.Unlock()
+
+	var latestMsgID string
+	if c.Last != nil {
+		latestMsgID = c.Last.ID
+	}
+
+	if !seen {
+		if !cur.Read {
+			return readStateEvent{}, false
+		}
+		return readStateEvent{
+			Thread:        c.ID,
+			Read:          true,
+			LastReadAt:    cur.LastReadAt,
+			SeenMessageID: latestMsgID,
+			Source:        source,
+		}, true
+	}
+
+	readChanged := prev.Read != cur.Read
+	lastReadAdvanced := cur.LastReadAt > prev.LastReadAt
+	if !readChanged && !lastReadAdvanced {
+		return readStateEvent{}, false
+	}
+	return readStateEvent{
+		Thread:        c.ID,
+		Read:          cur.Read,
+		LastReadAt:    cur.LastReadAt,
+		SeenMessageID: latestMsgID,
+		Source:        source,
+	}, true
 }
 
 func (h *helper) setState(state, why string) {
@@ -396,25 +508,128 @@ func (h *helper) setState(state, why string) {
 	h.state, h.stateErr = state, why
 }
 
-func (h *helper) onEvent(_ context.Context, ev *linkedingo.DecoratedEvent) {
+func (h *helper) onEvent(ctx context.Context, ev *linkedingo.DecoratedEvent) {
 	data := ev.Payload.Data
+	topic := ev.Topic.NthPrefixPart(2)
 	h.mu.Lock()
 	h.lastEvent = time.Now()
-	h.counts[data.Type]++
+	countKey := data.Type
+	if countKey == "" && topic != "" {
+		countKey = topic
+	}
+	h.counts[countKey]++
 	h.mu.Unlock()
+
+	switch topic {
+	case linkedingo.RealtimeEventTopicConversations, linkedingo.RealtimeEventTopicTabBadgeUpdate:
+		if data.DecoratedConversation != nil {
+			source := "conversation"
+			if topic == linkedingo.RealtimeEventTopicTabBadgeUpdate {
+				source = "tab_badge"
+			}
+			h.handleConversationUpdate(data.DecoratedConversation.Result, source)
+		} else {
+			go h.catchUp(ctx)
+		}
+		return
+	case linkedingo.RealtimeEventTopicMessages:
+		if data.DecoratedMessage != nil {
+			h.publishDecoratedMessage(data.DecoratedMessage.Result, ev.LeftServerAt.UnixMilli())
+		}
+		return
+	case linkedingo.RealtimeEventTopicMessageSeenReceipts:
+		if data.DecoratedSeenReceipt != nil {
+			h.publishSeenReceipt(data.DecoratedSeenReceipt.Result)
+		}
+		return
+	}
+
+	// Fallback for events without a recognized topic prefix (or unit-test fixtures).
 	switch {
 	case data.DecoratedMessage != nil:
-		msg := data.DecoratedMessage.Result
-		h.publish("message", map[string]any{
-			"thread":       h.thread(msg.Conversation.EntityURN),
-			"message":      h.message(msg),
-			"leftServerAt": ev.LeftServerAt.UnixMilli(),
-		})
+		h.publishDecoratedMessage(data.DecoratedMessage.Result, ev.LeftServerAt.UnixMilli())
 	case data.DecoratedConversation != nil:
-		h.publish("conversation", h.conversation(data.DecoratedConversation.Result))
+		h.handleConversationUpdate(data.DecoratedConversation.Result, "conversation")
 	case data.DecoratedSeenReceipt != nil:
-		h.publish("seen", map[string]any{})
+		h.publishSeenReceipt(data.DecoratedSeenReceipt.Result)
 	}
+}
+
+func (h *helper) publishDecoratedMessage(msg linkedingo.Message, leftServerAt int64) {
+	convURN := msg.Conversation.EntityURN
+	if convURN.IsEmpty() {
+		convURN = msg.ConversationURN
+	}
+	threadID := h.thread(convURN)
+	m := h.message(msg)
+	if m.ID != "" && threadID != "" {
+		h.rememberMessageThread(m.ID, threadID)
+	}
+	payload := map[string]any{
+		"thread":       threadID,
+		"message":      m,
+		"leftServerAt": leftServerAt,
+	}
+	if !msg.Conversation.EntityURN.IsEmpty() {
+		payload["conversation"] = h.conversation(msg.Conversation)
+	}
+	h.publish("message", payload)
+}
+
+func (h *helper) publishSeenReceipt(receipt linkedingo.SeenReceipt) {
+	msgID := tail(receipt.Message.EntityURN)
+	convURN := receipt.Message.Conversation.EntityURN
+	if convURN.IsEmpty() {
+		convURN = receipt.Message.ConversationURN
+	}
+	threadID := h.thread(convURN)
+	if threadID == "" && msgID != "" {
+		threadID = h.lookupMessageThread(msgID)
+	}
+	seenBy := h.person(receipt.SeenByParticipant)
+	seenAt := receipt.SeenAt.UnixMilli()
+	h.publish("seen", seenEvent{
+		Thread:     threadID,
+		MessageID:  msgID,
+		SeenAt:     seenAt,
+		SeenBy:     seenBy,
+		SeenBySelf: seenBy.Me,
+	})
+	if seenBy.Me && threadID != "" {
+		h.peopleMu.Lock()
+		prev := h.readState[threadID]
+		nextLastRead := prev.LastReadAt
+		if seenAt > nextLastRead {
+			nextLastRead = seenAt
+		}
+		h.readState[threadID] = convReadState{Read: true, LastReadAt: nextLastRead}
+		h.peopleMu.Unlock()
+		h.publish("read_state", readStateEvent{
+			Thread:        threadID,
+			Read:          true,
+			LastReadAt:    nextLastRead,
+			SeenMessageID: msgID,
+			Source:        "seen_receipt",
+		})
+	}
+}
+
+func (h *helper) rememberMessageThread(msgID, threadID string) {
+	if msgID == "" || threadID == "" {
+		return
+	}
+	h.peopleMu.Lock()
+	defer h.peopleMu.Unlock()
+	if len(h.msgThread) >= 5000 {
+		clear(h.msgThread)
+	}
+	h.msgThread[msgID] = threadID
+}
+
+func (h *helper) lookupMessageThread(msgID string) string {
+	h.peopleMu.Lock()
+	defer h.peopleMu.Unlock()
+	return h.msgThread[msgID]
 }
 
 func (h *helper) publish(kind string, body any) {
@@ -586,8 +801,12 @@ func (h *helper) conversation(c linkedingo.Conversation) conversation {
 		out.Title = strings.Join(names, ", ")
 	}
 	for _, m := range c.Messages.Elements {
-		if out.Last == nil || m.DeliveredAt.UnixMilli() > out.Last.At {
-			last := h.message(m)
+		msg := h.message(m)
+		if msg.ID != "" && out.ID != "" {
+			h.rememberMessageThread(msg.ID, out.ID)
+		}
+		if out.Last == nil || msg.At > out.Last.At {
+			last := msg
 			out.Last = &last
 		}
 	}
@@ -607,23 +826,59 @@ func (h *helper) routes() http.Handler {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		writeJSON(w, map[string]any{
-			"me": h.name, "state": h.state, "error": h.stateErr, "version": version,
+			"me": h.name, "meId": h.me.ID(), "state": h.state, "error": h.stateErr, "version": version,
 			"lastEvent": h.lastEvent.UnixMilli(), "events": h.counts, "listeners": len(h.subs),
 		})
 	})
 	mux.HandleFunc("GET /conversations", func(w http.ResponseWriter, r *http.Request) {
-		resp, err := h.cli.GetConversationsUpdatedBefore(r.Context(), timeParam(r))
+		cursor := r.URL.Query().Get("cursor")
+		resp, err := h.cli.GetConversationsPage(r.Context(), cursor)
 		if err != nil {
 			h.fail(w, err)
 			return
 		}
 		out := []conversation{}
+		nextCursor := ""
 		if resp != nil {
+			nextCursor = resp.Metadata.NextCursor
 			for _, c := range resp.Elements {
-				out = append(out, h.conversation(c))
+				conv := h.conversation(c)
+				out = append(out, conv)
+				// Seed baseline readState for unseen threads so subsequent diffs detect transitions.
+				if conv.ID != "" {
+					h.peopleMu.Lock()
+					if _, exists := h.readState[conv.ID]; !exists {
+						h.readState[conv.ID] = convReadState{Read: !conv.Unread, LastReadAt: conv.LastRead}
+					}
+					h.peopleMu.Unlock()
+				}
 			}
 		}
-		writeJSON(w, map[string]any{"conversations": out})
+		payload := map[string]any{"conversations": out}
+		if nextCursor != "" {
+			payload["nextCursor"] = nextCursor
+		}
+		writeJSON(w, payload)
+	})
+	mux.HandleFunc("POST /sync", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := h.fetchSync(r.Context())
+		if err != nil {
+			h.fail(w, err)
+			return
+		}
+		convs := []conversation{}
+		changes := []readStateEvent{}
+		if resp != nil {
+			for _, raw := range resp.Elements {
+				c := h.conversation(raw)
+				convs = append(convs, c)
+				if rs, changed := h.diffConversationReadState(c, "sync"); changed {
+					changes = append(changes, rs)
+					h.publish("read_state", rs)
+				}
+			}
+		}
+		writeJSON(w, map[string]any{"conversations": convs, "readStateChanges": changes})
 	})
 	mux.HandleFunc("GET /threads/{thread}/messages", func(w http.ResponseWriter, r *http.Request) {
 		thread := r.PathValue("thread")

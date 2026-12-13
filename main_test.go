@@ -18,6 +18,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -208,5 +209,231 @@ func TestReply(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("DELETE = %d", rec.Code)
+	}
+}
+
+type publishedEvent struct {
+	Type string         `json:"type"`
+	At   int64          `json:"at"`
+	Data map[string]any `json:"data"`
+}
+
+func drainEvents(t *testing.T, ch chan []byte) []publishedEvent {
+	t.Helper()
+	var out []publishedEvent
+	for {
+		select {
+		case raw := <-ch:
+			var ev publishedEvent
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				t.Fatalf("unmarshal event %q: %v", string(raw), err)
+			}
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func TestReadStateSyncAndTopics(t *testing.T) {
+	h := newHelper(zerolog.Nop(), &memStore{})
+	h.me = linkedingo.NewURN("urn:li:fsd_profile:ME")
+	ch := make(chan []byte, 32)
+	h.subs[ch] = struct{}{}
+
+	convURN := linkedingo.NewURN("urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-thread1=)")
+	msgURN := linkedingo.NewURN("urn:li:msg_message:(urn:li:fsd_profile:ME,2-msg1=)")
+
+	// 1. Incoming unread conversation on conversationsTopic emits conversation only (no read_state).
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic: linkedingo.NewURN("urn:li-realtime:conversationsTopic:urn:li:fsd_profile:ME"),
+		Payload: linkedingo.DecoratedEventPayload{
+			Data: linkedingo.DecoratedEventData{
+				Type: "ConversationDecoration",
+				DecoratedConversation: &linkedingo.DecoratedConversation{
+					Result: linkedingo.Conversation{
+						EntityURN:      convURN,
+						Read:           false,
+						LastActivityAt: jsontime.UMInt(1761300000000),
+						LastReadAt:     jsontime.UMInt(1761290000000),
+						Messages: linkedingo.CollectionResponse[any, linkedingo.Message]{
+							Elements: []linkedingo.Message{
+								{EntityURN: msgURN, DeliveredAt: jsontime.UMInt(1761300000000)},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	evs := drainEvents(t, ch)
+	if len(evs) != 1 || evs[0].Type != "conversation" {
+		t.Fatalf("initial unread events = %+v", evs)
+	}
+
+	// 2. Marking read via tabBadgeUpdateTopic with DecoratedConversation emits conversation + read_state.
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic: linkedingo.NewURN("urn:li-realtime:tabBadgeUpdateTopic:urn:li:fsd_profile:ME"),
+		Payload: linkedingo.DecoratedEventPayload{
+			Data: linkedingo.DecoratedEventData{
+				Type: "TabBadgeUpdate",
+				DecoratedConversation: &linkedingo.DecoratedConversation{
+					Result: linkedingo.Conversation{
+						EntityURN:      convURN,
+						Read:           true,
+						LastActivityAt: jsontime.UMInt(1761300000000),
+						LastReadAt:     jsontime.UMInt(1761300500000),
+						Messages: linkedingo.CollectionResponse[any, linkedingo.Message]{
+							Elements: []linkedingo.Message{
+								{EntityURN: msgURN, DeliveredAt: jsontime.UMInt(1761300000000)},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	evs = drainEvents(t, ch)
+	if len(evs) != 2 || evs[0].Type != "conversation" || evs[1].Type != "read_state" {
+		t.Fatalf("read transition events = %+v", evs)
+	}
+	if evs[1].Data["thread"] != "2-thread1=" || evs[1].Data["read"] != true || evs[1].Data["source"] != "tab_badge" || evs[1].Data["seenMessageId"] != "2-msg1=" {
+		t.Fatalf("read_state data = %+v", evs[1].Data)
+	}
+
+	// 3. Replaying the same read snapshot emits conversation only (no duplicate read_state).
+	h.handleConversationUpdate(linkedingo.Conversation{
+		EntityURN:  convURN,
+		Read:       true,
+		LastReadAt: jsontime.UMInt(1761300500000),
+	}, "sync")
+	evs = drainEvents(t, ch)
+	if len(evs) != 1 || evs[0].Type != "conversation" {
+		t.Fatalf("duplicate read snapshot events = %+v", evs)
+	}
+
+	// 4. TabBadgeUpdate with nil DecoratedConversation triggers GetConversationsBySyncToken catchUp.
+	h.fetchSync = func(_ context.Context) (*linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation], error) {
+		return &linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation]{
+			Elements: []linkedingo.Conversation{
+				{
+					EntityURN:  convURN,
+					Read:       true,
+					LastReadAt: jsontime.UMInt(1761300900000),
+				},
+			},
+		}, nil
+	}
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic: linkedingo.NewURN("urn:li-realtime:tabBadgeUpdateTopic:urn:li:fsd_profile:ME"),
+	})
+	var ev1, ev2 publishedEvent
+	for i := 0; i < 2; i++ {
+		raw := <-ch
+		var ev publishedEvent
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			t.Fatalf("unmarshal sync event: %v", err)
+		}
+		if i == 0 {
+			ev1 = ev
+		} else {
+			ev2 = ev
+		}
+	}
+	if ev1.Type != "conversation" || ev2.Type != "read_state" || ev2.Data["source"] != "sync" {
+		t.Fatalf("tabBadge sync events = %+v, %+v", ev1, ev2)
+	}
+}
+
+func TestSeenReceiptEmitsStructuredPayloadAndSelfReadState(t *testing.T) {
+	h := newHelper(zerolog.Nop(), &memStore{})
+	h.me = linkedingo.NewURN("urn:li:fsd_profile:ME")
+	ch := make(chan []byte, 32)
+	h.subs[ch] = struct{}{}
+
+	convURN := linkedingo.NewURN("urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-thread2=)")
+	msgURN := linkedingo.NewURN("urn:li:msg_message:(urn:li:fsd_profile:ME,2-msg2=)")
+
+	// Deliver message first so msgThread remembers msg -> thread mapping even when seen receipt omits conversation.
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic:        linkedingo.NewURN("urn:li-realtime:messagesTopic:urn:li:fsd_profile:ME"),
+		LeftServerAt: jsontime.UMInt(1761301000000),
+		Payload: linkedingo.DecoratedEventPayload{
+			Data: linkedingo.DecoratedEventData{
+				DecoratedMessage: &linkedingo.DecoratedMessage{
+					Result: linkedingo.Message{
+						EntityURN:    msgURN,
+						DeliveredAt:  jsontime.UMInt(1761301000000),
+						Body:         linkedingo.AttributedText{Text: "Hey Rowan"},
+						Conversation: linkedingo.Conversation{EntityURN: convURN},
+						Sender: linkedingo.MessagingParticipant{
+							EntityURN: linkedingo.NewURN("urn:li:fsd_profile:OTHER"),
+						},
+					},
+				},
+			},
+		},
+	})
+	_ = drainEvents(t, ch)
+
+	// Other participant's seen receipt emits `seen` (seenBySelf: false) and NOT `read_state`.
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic: linkedingo.NewURN("urn:li-realtime:messageSeenReceiptsTopic:urn:li:fsd_profile:ME"),
+		Payload: linkedingo.DecoratedEventPayload{
+			Data: linkedingo.DecoratedEventData{
+				DecoratedSeenReceipt: &linkedingo.DecoratedSeenReceipt{
+					Result: linkedingo.SeenReceipt{
+						SeenAt:            jsontime.UMInt(1761301100000),
+						Message:           linkedingo.Message{EntityURN: msgURN},
+						SeenByParticipant: linkedingo.MessagingParticipant{EntityURN: linkedingo.NewURN("urn:li:fsd_profile:OTHER")},
+					},
+				},
+			},
+		},
+	})
+	evs := drainEvents(t, ch)
+	if len(evs) != 1 || evs[0].Type != "seen" || evs[0].Data["seenBySelf"] != false || evs[0].Data["thread"] != "2-thread2=" {
+		t.Fatalf("other seen receipt events = %+v", evs)
+	}
+
+	// Self seen receipt emits structured `seen` (seenBySelf: true) AND `read_state`.
+	h.onEvent(context.Background(), &linkedingo.DecoratedEvent{
+		Topic: linkedingo.NewURN("urn:li-realtime:messageSeenReceiptsTopic:urn:li:fsd_profile:ME"),
+		Payload: linkedingo.DecoratedEventPayload{
+			Data: linkedingo.DecoratedEventData{
+				DecoratedSeenReceipt: &linkedingo.DecoratedSeenReceipt{
+					Result: linkedingo.SeenReceipt{
+						SeenAt:            jsontime.UMInt(1761301200000),
+						Message:           linkedingo.Message{EntityURN: msgURN},
+						SeenByParticipant: linkedingo.MessagingParticipant{EntityURN: linkedingo.NewURN("urn:li:fsd_profile:ME")},
+					},
+				},
+			},
+		},
+	})
+	evs = drainEvents(t, ch)
+	if len(evs) != 2 || evs[0].Type != "seen" || evs[0].Data["seenBySelf"] != true || evs[1].Type != "read_state" || evs[1].Data["source"] != "seen_receipt" {
+		t.Fatalf("self seen receipt events = %+v", evs)
+	}
+}
+
+func TestSyncEndpoint(t *testing.T) {
+	h := newHelper(zerolog.Nop(), &memStore{})
+	h.me = linkedingo.NewURN("urn:li:fsd_profile:ME")
+	h.token = "secret"
+	convURN := linkedingo.NewURN("urn:li:msg_conversation:(urn:li:fsd_profile:ME,2-sync1=)")
+	h.fetchSync = func(_ context.Context) (*linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation], error) {
+		return &linkedingo.CollectionResponse[linkedingo.ConversationSyncMetadata, linkedingo.Conversation]{
+			Elements: []linkedingo.Conversation{
+				{EntityURN: convURN, Read: true, LastReadAt: jsontime.UMInt(1761302000000)},
+			},
+		}, nil
+	}
+	req := httptest.NewRequest("POST", "/sync", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rec := httptest.NewRecorder()
+	h.routes().ServeHTTP(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"readStateChanges"`) || !strings.Contains(rec.Body.String(), `"2-sync1="`) {
+		t.Fatalf("sync = %d %s", rec.Code, rec.Body)
 	}
 }

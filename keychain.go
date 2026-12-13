@@ -1,3 +1,5 @@
+//go:build darwin
+
 // rasks-linkedin-helper - reads one person's LinkedIn inbox on their own Mac.
 // Copyright (C) 2026 Rasks
 //
@@ -27,8 +29,8 @@ import (
 // The item is the helper's own: macOS lets the binary that made it read it with no
 // prompt, and asks before anything else does.
 const (
-	keychainService = "Rasks LinkedIn"
-	keychainAccount = "session"
+	defaultKeychainService = "Rasks LinkedIn"
+	keychainAccount        = "session"
 )
 
 // errNoSession: nobody signed in on this Mac yet, or the person turned LinkedIn off.
@@ -77,8 +79,8 @@ func (k keychainStore) Save(s Session) error {
 	err = keychain.UpdateItem(k.query(), update)
 	if errors.Is(err, keychain.ErrorItemNotFound) {
 		item := k.query()
-		item.SetLabel("Rasks LinkedIn sign-in")
-		item.SetDescription("The LinkedIn session Rasks reads your inbox with")
+		item.SetLabel(k.service + " sign-in")
+		item.SetDescription("The LinkedIn session used to read your inbox")
 		item.SetAccessible(keychain.AccessibleAfterFirstUnlockThisDeviceOnly)
 		item.SetSynchronizable(keychain.SynchronizableNo)
 		item.SetData(data)
